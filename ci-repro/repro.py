@@ -5,34 +5,38 @@
 """Repro for yugabyte/yugabyte-db#38543: a dropped role is missed when the
 server closes through od_router_detach.
 
-Session A and session B log in as role R through Connection Manager. An admin
-drops R. B then runs one query whose last row looks up R (session_user), so the
-backend sends YbObjectDropped, followed by ErrorResponse and ReadyForQuery.
+Role R gets two idle, logged-in backends in its Connection Manager pool
+(sessions A and B each ran a query at the same time). An admin drops R.
+
+B then runs one statement. Its first step looks up R, so the backend sends
+YbObjectDropped. The statement catches that error and then sends a big
+NOTICE, so ReadyForQuery comes only after the notice.
 
 - control: B reads the whole reply. ConnMgr applies YbObjectDropped at
-  ReadyForQuery, R's routes go inactive, and A's next query is refused.
-- detach:  B has a tiny receive buffer, does not read, and closes its socket.
-  ConnMgr has parsed YbObjectDropped but is stuck flushing to B before it
-  reaches ReadyForQuery, so it closes the server through od_router_detach.
-  Without the fix the flag is dropped there, R's routes stay active, and A's
-  next query still runs.
+  ReadyForQuery and marks R's routes inactive, so A is refused next.
+- detach:  B does not read and resets its socket. ConnMgr has parsed
+  YbObjectDropped but is stuck flushing the notice to B, so it closes the
+  server through od_router_detach. Without the fix the flag is lost there,
+  R's routes stay active, and A's next query still runs on the other backend.
 
-Usage: uv run repro.py --host 127.0.0.1 --port 5433 [--tries 40]
+Usage: uv run repro.py --host 127.0.0.1 --port 5433 [--tries 10]
 Exit code 1 if the bug reproduced (A still served after a detach trial).
 """
 import argparse
 import socket
 import struct
 import sys
+import threading
 import time
 
 import psycopg
 
 ADMIN = dict(user="yugabyte", dbname="yugabyte")
+ROLE = "r38543"
 
 
-def admin(args):
-    return psycopg.connect(host=args.host, port=args.port, autocommit=True, **ADMIN)
+def connect(args, **kw):
+    return psycopg.connect(host=args.host, port=args.port, autocommit=True, **kw)
 
 
 def startup(sock, user, db):
@@ -41,23 +45,7 @@ def startup(sock, user, db):
         body += k.encode() + b"\0" + v.encode() + b"\0"
     body += b"\0"
     sock.sendall(struct.pack("!I", len(body) + 4) + body)
-    buf = b""
-    while True:
-        while len(buf) < 5:
-            chunk = sock.recv(65536)
-            if not chunk:
-                raise RuntimeError("closed during startup")
-            buf += chunk
-        typ, ln = buf[0:1], struct.unpack("!I", buf[1:5])[0]
-        while len(buf) < 1 + ln:
-            buf += sock.recv(65536)
-        if typ == b"E":
-            raise RuntimeError("startup error: %r" % buf[5:1 + ln])
-        if typ == b"R" and struct.unpack("!I", buf[5:9])[0] != 0:
-            raise RuntimeError("needs a password; run with trust auth")
-        buf = buf[1 + ln:]
-        if typ == b"Z":
-            return
+    return read_until_ready(sock)
 
 
 def query_msg(sql):
@@ -80,6 +68,10 @@ def read_until_ready(sock):
             if not chunk:
                 return seen
             buf += chunk
+        if typ == b"E" and not seen:
+            raise RuntimeError("error: %r" % buf[5:1 + ln])
+        if typ == b"R" and struct.unpack("!I", buf[5:9])[0] != 0:
+            raise RuntimeError("needs a password; run with trust auth")
         seen.append(typ.decode())
         buf = buf[1 + ln:]
         if typ == b"Z":
@@ -94,63 +86,71 @@ def a_is_served(conn):
         return "refused: " + str(e).strip().splitlines()[0]
 
 
-def trial(args, mode, rows, width):
-    role = "r38543"
-    with admin(args) as c:
-        c.execute(f"DROP ROLE IF EXISTS {role}")
-        c.execute(f"CREATE ROLE {role} LOGIN")
-    a = psycopg.connect(host=args.host, port=args.port, user=role, dbname="yugabyte", autocommit=True)
-    a.execute("SELECT 1").fetchone()  # A's backend is now an idle server in R's pool
+def two_backends(a, b):
+    """Make A and B run a query at the same time, so R's pool keeps two
+    logged-in backends after both go idle."""
+    a.execute("BEGIN")
+    a.execute("SELECT 1").fetchone()  # A holds backend 1
+    b.sendall(query_msg("SELECT 1"))  # B has to get backend 2
+    read_until_ready(b)
+    a.execute("COMMIT")
 
+
+def trial(args, mode):
+    with connect(args, **ADMIN) as c:
+        c.execute(f"DROP ROLE IF EXISTS {ROLE}")
+        c.execute(f"CREATE ROLE {ROLE} LOGIN")
+    a = connect(args, user=ROLE, dbname="yugabyte")
     b = socket.socket()
     if mode == "detach":
         b.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
     b.connect((args.host, args.port))
-    startup(b, role, "yugabyte")
+    startup(b, ROLE, "yugabyte")
+    two_backends(a, b)
 
-    with admin(args) as c:
-        c.execute(f"DROP ROLE {role}")
+    with connect(args, **ADMIN) as c:
+        c.execute(f"DROP ROLE {ROLE}")
     time.sleep(args.settle)
 
-    sql = (f"SELECT CASE WHEN g < {rows} THEN repeat('x', {width}) "
-           f"ELSE session_user::text END FROM generate_series(1, {rows}) g")
+    sql = ("DO $$ BEGIN "
+           "BEGIN PERFORM session_user::text; EXCEPTION WHEN others THEN NULL; END; "
+           f"RAISE NOTICE '%', repeat('x', {args.notice}); END $$")
     b.sendall(query_msg(sql))
     if mode == "control":
-        read_until_ready(b)
+        seen = read_until_ready(b)
         b.close()
     else:
-        time.sleep(args.stall)  # backend finishes; ConnMgr stalls flushing to B
+        seen = None
+        time.sleep(args.stall)  # backend is done; ConnMgr stalls flushing the notice to B
         b.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         b.close()  # RST, with ConnMgr's write to B still pending
     time.sleep(args.settle)
     served = a_is_served(a)
     a.close()
-    return served
+    return served, seen
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=5433)
-    p.add_argument("--tries", type=int, default=40)
+    p.add_argument("--tries", type=int, default=10)
     p.add_argument("--settle", type=float, default=1.5)
     p.add_argument("--stall", type=float, default=1.0)
+    p.add_argument("--notice", type=int, default=32 << 20, help="notice size in bytes")
     args = p.parse_args()
 
-    ctl = trial(args, "control", 20, 100)
-    print(f"control (B reads the reply): A served after DROP ROLE -> {ctl}")
+    ctl, seen = trial(args, "control")
+    print(f"control (B reads the reply, {''.join(seen)}): A after DROP ROLE -> {ctl}")
     if ctl is True:
         print("control did not refuse A; ConnMgr does not apply YbObjectDropped here at all")
         return 2
 
     reproduced = 0
     for i in range(args.tries):
-        rows = 200 + 37 * i
-        width = 8000 + 211 * i
-        served = trial(args, "detach", rows, width)
-        print(f"detach try {i:2d} rows={rows:5d} width={width:5d}: A served -> {served}")
-        if served is True:
-            reproduced += 1
+        served, _ = trial(args, "detach")
+        print(f"detach try {i:2d}: A after DROP ROLE -> {'SERVED' if served is True else served}")
+        reproduced += served is True
     print(f"\n{reproduced}/{args.tries} detach trials left the dropped role's session A served")
     return 1 if reproduced else 0
 
