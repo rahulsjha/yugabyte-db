@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs inside yugabyteci/yb_build_infra_almalinux9_x86_64 as a non-root user.
 # Builds the branch's parent (stock master) and runs the #38543 repro, then
-# applies only the router.c fix, rebuilds odyssey, and runs it again.
+# applies only the router.c fix, rebuilds odyssey, and runs it again. Each time
+# it also runs the new Java regression test.
 set -uo pipefail
 cd /src
 FIX_SHA=$(git log -1 --format=%H --grep="^\[#38543\]")   # the fix commit; later commits only add ci-repro/
@@ -43,14 +44,28 @@ run_repro() {
   python3 bin/yugabyted stop --base_dir "$base" >/dev/null 2>&1 || true
 }
 
+JTEST='org.yb.ysqlconnmgr.TestDroppedObjectRoutes#testDroppedRoleClosesItsSessionsAfterClientReset'
+run_java() {
+  local label=$1
+  echo "===== java test on $label"
+  ./yb_build.sh release --skip-cxx-build --java-test "$JTEST" --sj --no-ybc > "$OUT/java-$label.log" 2>&1
+  local rc=$?
+  grep -E "Tests run:|FAILURE|BUILD SUCCESS|BUILD FAILURE|Expected the session|AssertionError" "$OUT/java-$label.log" | tail -20
+  echo "java test exit code on $label: $rc"
+  mkdir -p "$OUT/java-$label"
+  find java -path '*surefire-reports*' -name '*TestDroppedObjectRoutes*' -exec cp {} "$OUT/java-$label/" \; 2>/dev/null
+}
+
 echo "===== stock: router.c from $FIX_SHA~1"
 git checkout -q "$FIX_SHA~1" -- src/odyssey/sources/router.c
 git diff --stat "$FIX_SHA" -- src/odyssey/sources/router.c
 build "${TARGETS[@]}" initial_sys_catalog_snapshot || exit 1
 run_repro stock
+run_java stock
 
 echo "===== fixed: router.c from $FIX_SHA"
 git checkout -q "$FIX_SHA" -- src/odyssey/sources/router.c
 git diff --stat "$FIX_SHA" -- src/odyssey/sources/router.c
 build odyssey || exit 1
 run_repro fixed
+run_java fixed
