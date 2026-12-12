@@ -17,7 +17,7 @@ TARGETS=(yb-master yb-tserver yb-admin yb-ts-cli gen_auto_flags_json postgres
 build() {
   local args=()
   for t in "$@"; do args+=(--target "$t"); done
-  ./yb_build.sh release "${args[@]}" --sj --skip-pg-parquet --no-ybc > "$OUT/build-$1-$$.log" 2>&1
+  ./yb_build.sh release "${args[@]}" --sj --skip-pg-parquet --skip-extra-pg-extensions --no-ybc > "$OUT/build-$1-$$.log" 2>&1
   local rc=$?
   tail -40 "$OUT/build-$1-$$.log"
   echo "build exit code: $rc"

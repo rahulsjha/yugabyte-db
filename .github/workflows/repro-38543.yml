@@ -18,15 +18,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 10
+      - name: Restore the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ccache
+          key: repro-38543-ccache-${{ github.run_id }}
+          restore-keys: repro-38543-ccache-
       - name: Build and run the repro
         env:
           TRIES: "40"
         run: |
-          mkdir -p out ybbuild home
-          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/ci -e USER=ci -e TRIES \
-            -v "$PWD:/src" -v "$PWD/out:/out" -v "$PWD/ybbuild:/opt/yb-build" -v "$PWD/home:/home/ci" \
+          mkdir -p out ybbuild home ccache
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/ci -e USER=ci -e YB_CCACHE_DIR=/ccache -e TRIES \
+            -v "$PWD:/src" -v "$PWD/out:/out" -v "$PWD/ybbuild:/opt/yb-build" -v "$PWD/home:/home/ci" -v "$PWD/ccache:/ccache" \
             yugabyteci/yb_build_infra_almalinux9_x86_64:latest \
             bash -c 'git config --global --add safe.directory /src && bash /src/ci-repro/ci.sh'
+      - name: Show compiler cache size
+        if: always()
+        run: du -sh ccache || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
