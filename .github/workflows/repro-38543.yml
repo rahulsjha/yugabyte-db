@@ -1,0 +1,33 @@
+name: repro-38543
+# Builds yugabyte-db (this branch's parent and the #38543 fix) and runs the
+# repro script on both. Runs on a push to the fork's repro-38543 branch only.
+on:
+  push:
+    branches: [repro-38543]
+
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          sudo docker image prune -af >/dev/null
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Build and run the repro
+        env:
+          TRIES: "40"
+        run: |
+          mkdir -p out && chmod 777 out . && sudo chmod -R a+rwX .
+          docker run --rm -v "$PWD:/src" -v "$PWD/out:/out" -e TRIES \
+            yugabyteci/yb_build_infra_almalinux9_x86_64:latest \
+            bash -c 'useradd -m ci 2>/dev/null; mkdir -p /opt/yb-build && chown -R ci /opt/yb-build /src /out; su ci -c "git config --global --add safe.directory /src; TRIES=$TRIES bash /src/ci-repro/ci.sh"'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repro-38543
+          path: out/
