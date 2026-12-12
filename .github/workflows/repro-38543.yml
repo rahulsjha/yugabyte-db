@@ -23,7 +23,7 @@ jobs:
           TRIES: "40"
         run: |
           mkdir -p out ybbuild home
-          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/ci -e TRIES \
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/ci -e USER=ci -e TRIES \
             -v "$PWD:/src" -v "$PWD/out:/out" -v "$PWD/ybbuild:/opt/yb-build" -v "$PWD/home:/home/ci" \
             yugabyteci/yb_build_infra_almalinux9_x86_64:latest \
             bash -c 'git config --global --add safe.directory /src && bash /src/ci-repro/ci.sh'
