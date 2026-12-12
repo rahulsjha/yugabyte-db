@@ -4,14 +4,24 @@
 # applies only the router.c fix, rebuilds odyssey, and runs it again.
 set -uo pipefail
 cd /src
-FIX_SHA=$(git rev-parse HEAD~1)      # the #38543 fix commit; HEAD adds ci-repro/
+FIX_SHA=$(git log -1 --format=%H --grep="^\[#38543\]")   # the fix commit; later commits only add ci-repro/
+[ -n "$FIX_SHA" ] || { echo "fix commit not found"; exit 1; }
 OUT=/out
 mkdir -p "$OUT"
 export PATH="$HOME/.local/bin:$PATH"
 python3 -m pip install --user -q uv
 
+# Same subset yb_build.sh builds for the Connection Manager Java tests.
+TARGETS=(yb-master yb-tserver yb-admin yb-ts-cli gen_auto_flags_json postgres
+  update_ysql_conn_mgr_template update_ysql_migrations odyssey)
 build() {
-  ./yb_build.sh release "$@" --sj --skip-pg-parquet --no-ybc 2>&1 | tail -40
+  local args=()
+  for t in "$@"; do args+=(--target "$t"); done
+  ./yb_build.sh release "${args[@]}" --sj --skip-pg-parquet --no-ybc > "$OUT/build-$1-$$.log" 2>&1
+  local rc=$?
+  tail -40 "$OUT/build-$1-$$.log"
+  echo "build exit code: $rc"
+  return $rc
 }
 
 run_repro() {
@@ -36,11 +46,11 @@ run_repro() {
 echo "===== stock: router.c from $FIX_SHA~1"
 git checkout -q "$FIX_SHA~1" -- src/odyssey/sources/router.c
 git diff --stat "$FIX_SHA" -- src/odyssey/sources/router.c
-build daemons initdb odyssey
+build "${TARGETS[@]}" initial_sys_catalog_snapshot || exit 1
 run_repro stock
 
 echo "===== fixed: router.c from $FIX_SHA"
 git checkout -q "$FIX_SHA" -- src/odyssey/sources/router.c
 git diff --stat "$FIX_SHA" -- src/odyssey/sources/router.c
-build odyssey
+build odyssey || exit 1
 run_repro fixed

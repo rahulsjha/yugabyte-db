@@ -17,7 +17,7 @@ jobs:
           df -h /
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 10
       - name: Build and run the repro
         env:
           TRIES: "40"
