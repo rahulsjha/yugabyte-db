@@ -48,7 +48,7 @@ JTEST='org.yb.ysqlconnmgr.TestDroppedObjectRoutes#testDroppedRoleClosesItsSessio
 run_java() {
   local label=$1
   echo "===== java test on $label"
-  ./yb_build.sh release --skip-cxx-build --java-test "$JTEST" --sj --no-ybc > "$OUT/java-$label.log" 2>&1
+  ./yb_build.sh release --skip-cxx-build --java-test "$JTEST" --no-ybc > "$OUT/java-$label.log" 2>&1
   local rc=$?
   grep -E "Tests run:|FAILURE|BUILD SUCCESS|BUILD FAILURE|Expected the session|AssertionError" "$OUT/java-$label.log" | tail -20
   echo "java test exit code on $label: $rc"
