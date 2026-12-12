@@ -5,8 +5,17 @@
 # it also runs the new Java regression test.
 set -uo pipefail
 cd /src
+git fetch -q --deepen=50 origin 2>&1 | tail -2
 FIX_SHA=$(git log -1 --format=%H --grep="^\[#38543\]")   # the fix commit; later commits only add ci-repro/
 [ -n "$FIX_SHA" ] || { echo "fix commit not found"; exit 1; }
+git cat-file -e "$FIX_SHA~1" || { echo "parent of the fix commit is not in the clone"; exit 1; }
+
+# YB's Java tests run on JDK 8 (or 11); newer JDKs refuse the minicluster's reflection.
+ls /usr/lib/jvm 2>/dev/null
+for d in /usr/lib/jvm/java-1.8.0* /usr/lib/jvm/java-11*; do
+  if [ -x "$d/bin/java" ]; then export JAVA_HOME=$d; export PATH="$d/bin:$PATH"; break; fi
+done
+echo "JAVA_HOME=${JAVA_HOME:-unset}"; java -version 2>&1 | head -1
 OUT=/out
 mkdir -p "$OUT"
 export PATH="$HOME/.local/bin:$PATH"
@@ -45,27 +54,35 @@ run_repro() {
 }
 
 JTEST='org.yb.ysqlconnmgr.TestDroppedObjectRoutes#testDroppedRoleClosesItsSessionsAfterClientReset'
+JTEST_EXISTING='org.yb.ysqlconnmgr.TestDroppedObjectRoutes#testDroppedRoleClosesItsSessions'
 run_java() {
-  local label=$1
-  echo "===== java test on $label"
-  ./yb_build.sh release --skip-cxx-build --java-test "$JTEST" --no-ybc > "$OUT/java-$label.log" 2>&1
+  local label=$1 test=$2 name=${2##*#}
+  echo "===== java $name on $label"
+  ./yb_build.sh release --skip-cxx-build --java-test "$test" --no-ybc > "$OUT/java-$label-$name.log" 2>&1
   local rc=$?
-  grep -E "Tests run:|FAILURE|BUILD SUCCESS|BUILD FAILURE|Expected the session|AssertionError" "$OUT/java-$label.log" | tail -20
-  echo "java test exit code on $label: $rc"
-  mkdir -p "$OUT/java-$label"
-  find java -path '*surefire-reports*' -name '*TestDroppedObjectRoutes*' -exec cp {} "$OUT/java-$label/" \; 2>/dev/null
+  grep -E "Tests run:|Expected the session|AssertionError|Exception:" "$OUT/java-$label-$name.log" | head -8
+  echo "java $name exit code on $label: $rc"
+  mkdir -p "$OUT/java-$label-$name"
+  find java -path "*surefire-reports*$name*" -type f -exec cp {} "$OUT/java-$label-$name/" \; 2>/dev/null
 }
 
 echo "===== stock: router.c from $FIX_SHA~1"
-git checkout -q "$FIX_SHA~1" -- src/odyssey/sources/router.c
+git checkout -q "$FIX_SHA~1" -- src/odyssey/sources/router.c || exit 1
 git diff --stat "$FIX_SHA" -- src/odyssey/sources/router.c
 build "${TARGETS[@]}" initial_sys_catalog_snapshot || exit 1
+echo "stock router.c yb_apply_dropped_object calls: $(grep -c yb_apply_dropped_object src/odyssey/sources/router.c)"
+STOCK_SUM=$(sha256sum build/latest/bin/odyssey | cut -c1-16); echo "stock odyssey sha256: $STOCK_SUM"
 run_repro stock
-run_java stock
+run_java stock "$JTEST_EXISTING"
+run_java stock "$JTEST"
 
 echo "===== fixed: router.c from $FIX_SHA"
-git checkout -q "$FIX_SHA" -- src/odyssey/sources/router.c
+git checkout -q "$FIX_SHA" -- src/odyssey/sources/router.c || exit 1
 git diff --stat "$FIX_SHA" -- src/odyssey/sources/router.c
 build odyssey || exit 1
+echo "fixed router.c yb_apply_dropped_object calls: $(grep -c yb_apply_dropped_object src/odyssey/sources/router.c)"
+FIXED_SUM=$(sha256sum build/latest/bin/odyssey | cut -c1-16); echo "fixed odyssey sha256: $FIXED_SUM"
+[ "$STOCK_SUM" != "$FIXED_SUM" ] || { echo "stock and fixed odyssey are the same binary"; exit 1; }
 run_repro fixed
-run_java fixed
+run_java fixed "$JTEST_EXISTING"
+run_java fixed "$JTEST"
