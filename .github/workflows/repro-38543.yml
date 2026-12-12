@@ -22,10 +22,11 @@ jobs:
         env:
           TRIES: "40"
         run: |
-          mkdir -p out && chmod 777 out . && sudo chmod -R a+rwX .
-          docker run --rm -v "$PWD:/src" -v "$PWD/out:/out" -e TRIES \
+          mkdir -p out ybbuild home
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/home/ci -e TRIES \
+            -v "$PWD:/src" -v "$PWD/out:/out" -v "$PWD/ybbuild:/opt/yb-build" -v "$PWD/home:/home/ci" \
             yugabyteci/yb_build_infra_almalinux9_x86_64:latest \
-            bash -c 'useradd -m ci 2>/dev/null; mkdir -p /opt/yb-build && chown -R ci /opt/yb-build /src /out; su ci -c "git config --global --add safe.directory /src; TRIES=$TRIES bash /src/ci-repro/ci.sh"'
+            bash -c 'git config --global --add safe.directory /src && bash /src/ci-repro/ci.sh'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
