@@ -19,13 +19,16 @@ echo "JAVA_HOME=${JAVA_HOME:-unset}"; java -version 2>&1 | head -1
 # Only JDK 17 is in this image. ProcessUtil.pidOfProcess reads ProcessImpl.pid by
 # reflection, so the test JVM needs java.lang opened. Pass it to surefire's argLine
 # only (pom.xml: argLine=${testArgLine}) through a java @argfile, keeping the pom's
-# default test args; yb_build.sh word-splits user_mvn_opts, so it must be one token.
+# default test args.
 cat > /tmp/yb-test-jvm.args <<'ARGS'
 -enableassertions -Xmx3000m -Djava.security.egd=file:/dev/./urandom
 -Djava.net.preferIPv4Stack=true -Djava.awt.headless=true
 --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED
 --add-opens=java.base/java.io=ALL-UNNAMED
 ARGS
+# yb_build.sh resets user_mvn_opts_for_java_test when it sources common-test-env.sh,
+# so hand the property to Maven through .mvn/maven.config, which every mvn run reads.
+mkdir -p java/.mvn && echo "-DtestArgLine=@/tmp/yb-test-jvm.args" > java/.mvn/maven.config
 OUT=/out
 mkdir -p "$OUT"
 export PATH="$HOME/.local/bin:$PATH"
@@ -68,8 +71,7 @@ JTEST_EXISTING='org.yb.ysqlconnmgr.TestDroppedObjectRoutes#testDroppedRoleCloses
 run_java() {
   local label=$1 test=$2 name=${2##*#}
   echo "===== java $name on $label"
-  user_mvn_opts="-DtestArgLine=@/tmp/yb-test-jvm.args" \
-    ./yb_build.sh release --skip-cxx-build --java-test "$test" --no-ybc > "$OUT/java-$label-$name.log" 2>&1
+  ./yb_build.sh release --skip-cxx-build --java-test "$test" --no-ybc > "$OUT/java-$label-$name.log" 2>&1
   local rc=$?
   grep -E "Tests run:|Expected the session|AssertionError|Exception:|\[ERROR\]" "$OUT/java-$label-$name.log" | head -12
   echo "java $name exit code on $label: $rc"
