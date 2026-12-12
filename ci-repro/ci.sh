@@ -16,6 +16,9 @@ for d in /usr/lib/jvm/java-1.8.0* /usr/lib/jvm/java-11*; do
   if [ -x "$d/bin/java" ]; then export JAVA_HOME=$d; export PATH="$d/bin:$PATH"; break; fi
 done
 echo "JAVA_HOME=${JAVA_HOME:-unset}"; java -version 2>&1 | head -1
+# Only JDK 17 is in this image. ProcessUtil.pidOfProcess reads ProcessImpl.pid by
+# reflection, so open java.lang to the test JVM (surefire forks a plain `java`).
+export JDK_JAVA_OPTIONS="--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED"
 OUT=/out
 mkdir -p "$OUT"
 export PATH="$HOME/.local/bin:$PATH"
