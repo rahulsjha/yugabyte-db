@@ -10,13 +10,13 @@ Role R gets two idle, logged-in backends in its Connection Manager pool
 
 B then runs one statement. Its first step looks up R, so the backend sends
 YbObjectDropped. The statement catches that error and then sends a big
-NOTICE, so ReadyForQuery comes only after the notice.
+NOTICE and sleeps, so ReadyForQuery comes only seconds after the notice.
 
 - control: B reads the whole reply. ConnMgr applies YbObjectDropped at
   ReadyForQuery and marks R's routes inactive, so A is refused next.
-- detach:  B does not read and resets its socket. ConnMgr has parsed
-  YbObjectDropped but is stuck flushing the notice to B, so it closes the
-  server through od_router_detach. Without the fix the flag is lost there,
+- detach:  B does not read and resets its socket during the sleep. ConnMgr
+  has parsed YbObjectDropped but not ReadyForQuery, and is stuck flushing the
+  notice to B, so it closes the server through od_router_detach. Without the fix the flag is lost there,
   R's routes stay active, and A's next query still runs on the other backend.
 
 Usage: uv run repro.py --host 127.0.0.1 --port 5433 [--tries 10]
@@ -114,7 +114,8 @@ def trial(args, mode):
 
     sql = ("DO $$ BEGIN "
            "BEGIN PERFORM session_user::text; EXCEPTION WHEN others THEN NULL; END; "
-           f"RAISE NOTICE '%', repeat('x', {args.notice}); END $$")
+           f"RAISE NOTICE '%', repeat('x', {args.notice}); "
+           f"PERFORM pg_sleep({args.sleep}); END $$")
     b.sendall(query_msg(sql))
     if mode == "control":
         seen = read_until_ready(b)
@@ -137,6 +138,7 @@ def main():
     p.add_argument("--tries", type=int, default=10)
     p.add_argument("--settle", type=float, default=1.5)
     p.add_argument("--stall", type=float, default=1.0)
+    p.add_argument("--sleep", type=float, default=4.0, help="backend sleep after the notice")
     p.add_argument("--notice", type=int, default=32 << 20, help="notice size in bytes")
     args = p.parse_args()
 
