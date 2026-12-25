@@ -26,11 +26,12 @@
 #include "executor/spi.h"
 #include "extension_util.h"
 #include "json_util.h"
+#include "nodes/queryjumble.h"
+#include "parser/parser.h"
 #include "pg_yb_utils.h"
 #include "source_ddl_end_handler.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
-#include "utils/queryjumble.h"
 
 PG_MODULE_MAGIC;
 
@@ -142,6 +143,8 @@ IsProcessedDdl()
  * Util functions.
  */
 static void RecordTempRelationDDL();
+static bool CapturedStatementIsPrepare();
+static void CheckSourceCreateTableAs(EventTriggerData *trig_data);
 static void XClusterAnalyzeRelEnd(Oid relid);
 static void XClusterProcessUtility(PlannedStmt *pstmt,
 								   const char *queryString,
@@ -314,7 +317,7 @@ ValidateExtensionScriptStatement(CommandTag command_tag)
 	char	   *extension_name = get_extension_name(CurrentExtensionObject);
 
 	if (extension_name != NULL &&
-		strcmp(extension_name, EXTENSION_NAME) == 0)
+		strcmp(extension_name, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0)
 		return;
 
 	if (IsPassThroughDdlCommandSupported(command_tag))
@@ -422,7 +425,7 @@ InsertIntoTable(const char *table_name, int64 ddl_end_time, int64 query_id,
 	appendStringInfo(&query_buf,
 					 "INSERT INTO %s.%s (ddl_end_time, query_id, yb_data) values "
 					 "($1,$2,$3)",
-					 EXTENSION_NAME, table_name);
+					 YB_XCLUSTER_DDL_REPLICATION_NAME, table_name);
 
 	arg_types[0] = INT8OID;
 	arg_vals[0] = Int64GetDatum(ddl_end_time);
@@ -452,14 +455,17 @@ InsertIntoReplicatedDDLs(int64 ddl_end_time, int64 query_id)
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.InsertIntoReplicatedDDLs context");
 
-	JsonbParseState *state = NULL;
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
 
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
-	JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+	JsonbValue *jsonb_val = state->result;
 	Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
-	InsertIntoTable(REPLICATED_DDLS_TABLE_NAME, ddl_end_time, query_id, jsonb);
+	InsertIntoTable(YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME, ddl_end_time,
+					query_id, jsonb);
 
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }
@@ -476,9 +482,10 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceDDLEnd context");
 
 	/* Begin constructing json, fill common fields first. */
-	JsonbParseState *state = NULL;
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
 
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
 	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
 	(void) AddStringJsonEntry(state, "command_tag",
@@ -508,7 +515,8 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 	if (yb_should_replicate_ddl)
 	{
 		/* Construct the jsonb and insert completed row into ddl_queue table. */
-		JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+		JsonbValue *jsonb_val = state->result;
 		Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
 		/*
@@ -527,7 +535,8 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 		TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
 		int64		query_id = random();
 
-		InsertIntoTable(DDL_QUEUE_TABLE_NAME, epoch_time, query_id, jsonb);
+		InsertIntoTable(YB_XCLUSTER_DDL_QUEUE_TABLE_NAME, epoch_time, query_id,
+						jsonb);
 
 		/*
 		 * Also insert into the replicated_ddls table to handle switchovers.
@@ -624,7 +633,65 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 		return;
 	}
 
+	if (trig_data->parsetree != NULL &&
+		IsA(trig_data->parsetree, CreateTableAsStmt))
+		CheckSourceCreateTableAs(trig_data);
+
 	ClearRewrittenTableOidList();
+}
+
+/*
+ * Reject a CREATE TABLE AS / SELECT INTO whose captured text the target can't
+ * replay as it ran on the source.  Temporary tables are not replicated.
+ */
+static void
+CheckSourceCreateTableAs(EventTriggerData *trig_data)
+{
+	CreateTableAsStmt *ctas = castNode(CreateTableAsStmt, trig_data->parsetree);
+	const char *tag = GetCommandTagName(trig_data->tag);
+
+	if (CreateTableAsUsesParams(ctas) && !CreateTableAsIntoTemp(ctas))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s with bound parameters is not supported", tag),
+				 errdetail("This database is being replicated using xCluster "
+						   "automatic mode, which does not support %s "
+						   "statements that reference variables or "
+						   "parameters.", tag),
+				 errhint("Put the values in the statement text as literals, or "
+						 "use EXECUTE format().")));
+
+	/*
+	 * PREPARE accepts SELECT INTO but not CREATE TABLE AS, so only check the
+	 * captured text of a SELECT INTO.
+	 */
+	if ((CreateTableAsExecutesPrepared(ctas) ||
+		 (ctas->is_select_into && CapturedStatementIsPrepare())) &&
+		!CreateTableAsIntoTemp(ctas))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s with a prepared statement is not supported", tag),
+				 errdetail("This database is being replicated using xCluster "
+						   "automatic mode, which does not support %s "
+						   "statements run through PREPARE and EXECUTE.", tag),
+				 errhint("Run the statement directly.")));
+}
+
+/*
+ * Whether the captured statement is a PREPARE.  An EXECUTE of a prepared
+ * SELECT INTO runs it with the whole PREPARE statement as its query string.
+ */
+static bool
+CapturedStatementIsPrepare()
+{
+	List	   *raw;
+
+	if (query_string == NULL || query_len <= 0)
+		return false;
+
+	raw = raw_parser(pnstrdup(query_string, query_len), RAW_PARSE_DEFAULT);
+	return list_length(raw) == 1 &&
+		IsA(linitial_node(RawStmt, raw)->stmt, PrepareStmt);
 }
 
 /*
@@ -750,7 +817,7 @@ DetectSelfExtensionDdl(CommandTag command_tag)
 	char	   *extension_name = GetExtensionName(command_tag);
 
 	if (extension_name != NULL &&
-		strcmp(extension_name, EXTENSION_NAME) == 0 &&
+		strcmp(extension_name, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0 &&
 		self_extension_ddl_depth == 0)
 		self_extension_ddl_depth = current_process_utility_depth;
 }
@@ -889,9 +956,10 @@ HandleSourceAnalyzeEnd(Oid relid)
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceAnalyzeEnd context");
 
-	JsonbParseState *state = NULL;
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
 
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
 
 	char	   *analyze_query = PushAnalyzedRelation(state, relid);
@@ -907,13 +975,15 @@ HandleSourceAnalyzeEnd(Oid relid)
 		if (current_user)
 			(void) AddStringJsonEntry(state, "user", current_user);
 
-		JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+		JsonbValue *jsonb_val = state->result;
 		Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
 		TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
 		int64		query_id = random();
 
-		InsertIntoTable(DDL_QUEUE_TABLE_NAME, epoch_time, query_id, jsonb);
+		InsertIntoTable(YB_XCLUSTER_DDL_QUEUE_TABLE_NAME, epoch_time, query_id,
+						jsonb);
 
 		/*
 		 * Also insert into the replicated_ddls table to handle switchovers, see
@@ -949,7 +1019,7 @@ XClusterAnalyzeRelEnd(Oid relid)
 						YBCGetXClusterRole(MyDatabaseId));
 
 	if (role == XCLUSTER_ROLE_UNAVAILABLE &&
-		OidIsValid(get_extension_oid(EXTENSION_NAME, true)))
+		OidIsValid(get_extension_oid(YB_XCLUSTER_DDL_REPLICATION_NAME, true)))
 		ereport(ERROR,
 				(errcode(ERRCODE_YB_ERROR),
 				 errmsg("cannot replicate this ANALYZE: xCluster DDL replication is "
