@@ -4,7 +4,7 @@ name: repro-38985r
 # repro-38985r branch only.
 on:
   push:
-    branches: [repro-38985r]
+    branches: ['repro-38985*']
 
 jobs:
   repro:
