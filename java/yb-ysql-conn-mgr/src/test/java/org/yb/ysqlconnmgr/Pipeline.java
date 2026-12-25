@@ -367,14 +367,36 @@ public class Pipeline {
    * backend answers. Expectations are not checked, and the connection cannot run another pipeline.
    */
   public void sendWithoutReading() throws IOException {
-    for (Step step : steps) {
-      if (step.kind == Kind.PAUSE) {
-        throw new IllegalStateException("sendWithoutReading() does not support pause()");
-      }
-    }
+    requireNoPause("sendWithoutReading()");
     LOG.info("sent   {} (not reading the responses)", sentNotation());
     writeSegment(0, steps.size());
     conn.markTailUnread();
+  }
+
+  /**
+   * Sends the pipeline in one write and reads only the first byte of the response, the type of
+   * its first message, for a client that goes away once the backend has started to answer.
+   * Expectations are not checked, and the connection cannot run another pipeline.
+   */
+  public char sendAndReadFirstByte() throws IOException {
+    requireNoPause("sendAndReadFirstByte()");
+    LOG.info("sent   {} (reading only the first byte of the response)", sentNotation());
+    writeSegment(0, steps.size());
+    conn.markTailUnread();
+    int type = conn.readByte();
+    if (type < 0) {
+      throw new IOException("Connection closed before the first byte of the response");
+    }
+    LOG.info("read   first byte {}", (char) type);
+    return (char) type;
+  }
+
+  private void requireNoPause(String method) {
+    for (Step step : steps) {
+      if (step.kind == Kind.PAUSE) {
+        throw new IllegalStateException(method + " does not support pause()");
+      }
+    }
   }
 
   public PipelineResult run() throws Exception {

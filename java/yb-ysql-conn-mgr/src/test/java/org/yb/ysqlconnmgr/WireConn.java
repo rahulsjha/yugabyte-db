@@ -232,6 +232,8 @@ public class WireConn implements AutoCloseable {
     private boolean gssEncRequestFirst = false;
     private boolean declinedSslRequestFirst = false;
     private boolean ssl;
+    private String user = USER;
+    private int tserverIndex = 0;
 
     Builder(MiniYBCluster cluster) {
       this.cluster = cluster;
@@ -253,6 +255,18 @@ public class WireConn implements AutoCloseable {
     // disabled. The connection stays in plaintext.
     public Builder declinedSslRequestFirst() {
       this.declinedSslRequestFirst = true;
+      return this;
+    }
+
+    // The role the StartupMessage connects as; yugabyte by default.
+    public Builder user(String user) {
+      this.user = user;
+      return this;
+    }
+
+    // Which tserver to connect to, as an index into the cluster's contact points; 0 by default.
+    public Builder tserver(int tserverIndex) {
+      this.tserverIndex = tserverIndex;
       return this;
     }
 
@@ -328,8 +342,8 @@ public class WireConn implements AutoCloseable {
     // Opens the TCP connection without sending anything.
     public WireConn open() throws IOException {
       InetSocketAddress target = endpoint == ConnectionEndpoint.POSTGRES
-          ? cluster.getPostgresContactPoints().get(0)
-          : cluster.getYsqlConnMgrContactPoints().get(0);
+          ? cluster.getPostgresContactPoints().get(tserverIndex)
+          : cluster.getYsqlConnMgrContactPoints().get(tserverIndex);
       LOG.info("Connecting raw socket to {}", target);
       Socket socket = new Socket();
       try {
@@ -373,9 +387,9 @@ public class WireConn implements AutoCloseable {
         if (ssl) {
           conn = conn.startTls();
         }
-        LOG.info("Sending startup as {}/{}", USER, DATABASE);
+        LOG.info("Sending startup as {}/{}", user, DATABASE);
         conn.sendRaw(PgWireProtocol.buildStartupMessage(
-            protocolVersion, USER, DATABASE, startupParams));
+            protocolVersion, user, DATABASE, startupParams));
         return conn;
       } catch (Exception e) {
         conn.closeAbruptly();
